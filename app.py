@@ -1,0 +1,110 @@
+"""australiafy: post an emoji in the channel, get it back upside down."""
+
+import io
+import json
+import logging
+import os
+import re
+import subprocess
+import tempfile
+import urllib.request
+
+from slack_bolt import App
+from slack_bolt.adapter.socket_mode import SocketModeHandler
+from slack_sdk import WebClient
+from slack_sdk.errors import SlackApiError
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("australiafy")
+
+CHANNEL = os.environ["SLACK_CHANNEL_ID"]
+PREFIX = os.environ.get("EMOJI_PREFIX", "au-")
+EMOJI_DATA = "https://cdn.jsdelivr.net/npm/emoji-datasource@15.1.2/emoji.json"
+EMOJI_IMG = "https://cdn.jsdelivr.net/npm/emoji-datasource-apple@15.1.2/img/apple/64/"
+
+app = App(token=os.environ["SLACK_BOT_TOKEN"], request_verification_enabled=False)
+
+# The bot can't add emoji, so uploads go through a user session (xoxc + d cookie).
+uploader = WebClient(
+    token=os.environ["SLACK_USER_XOXC"],
+    base_url=f"https://{os.environ.get('SLACK_WORKSPACE', 'hackclub')}.slack.com/api/",
+    headers={"Cookie": f"d={os.environ['SLACK_USER_XOXD']}"},
+)
+
+with urllib.request.urlopen(EMOJI_DATA) as r:
+    STANDARD = {n: e["image"] for e in json.load(r) for n in e["short_names"]}
+
+custom: dict[str, str] = {}
+
+
+def refresh_custom():
+    custom.clear()
+    custom.update(app.client.emoji_list()["emoji"])
+
+
+def image_url(name: str, depth: int = 0) -> str | None:
+    if name not in custom and name not in STANDARD:
+        refresh_custom()
+    url = custom.get(name)
+    if url and url.startswith("alias:") and depth < 3:
+        return image_url(url[len("alias:"):], depth + 1)
+    if url:
+        return url
+    if name in STANDARD:
+        return EMOJI_IMG + STANDARD[name]
+    return None
+
+
+def flip(data: bytes, ext: str) -> bytes:
+    with tempfile.TemporaryDirectory() as d:
+        src, dst = f"{d}/in.{ext}", f"{d}/out.{ext}"
+        open(src, "wb").write(data)
+        cmd = ["magick", src, "-coalesce", "-rotate", "180", "+repage"]
+        if ext == "gif":
+            cmd += ["-layers", "optimize"]
+        subprocess.run([*cmd, dst], check=True)
+        return open(dst, "rb").read()
+
+
+def australiafy(name: str) -> str | None:
+    new = (PREFIX + name)[:100]
+    if new in custom:
+        return new
+    url = image_url(name)
+    if not url:
+        return None  # not an emoji, e.g. "12:30:45"
+    ext = url.rsplit(".", 1)[-1].split("?")[0].lower()
+    with urllib.request.urlopen(url) as r:
+        image = io.BytesIO(flip(r.read(), ext))
+    image.name = f"{new}.{ext}"
+    try:
+        uploader.api_call("emoji.add", data={"name": new, "mode": "data"}, files={"image": image})
+    except SlackApiError as e:
+        if e.response.get("error") != "error_name_taken":
+            raise
+    custom[new] = url
+    return new
+
+
+@app.event("message")
+def on_message(event, client):
+    if event.get("channel") != CHANNEL or event.get("subtype") or event.get("bot_id"):
+        return
+    names = re.findall(r":([a-z0-9_+'\-]+):", event.get("text", ""))
+    names = [n for n in dict.fromkeys(names) if not n.startswith("skin-tone-")][:10]
+    for name in names:
+        try:
+            new = australiafy(name)
+            if new:
+                client.reactions_add(channel=CHANNEL, timestamp=event["ts"], name=new)
+        except Exception as e:
+            log.exception("failed on %s", name)
+            client.chat_postMessage(
+                channel=CHANNEL, thread_ts=event["ts"], text=f"couldn't flip `:{name}:`: {e}"
+            )
+
+
+if __name__ == "__main__":
+    app.client.conversations_join(channel=CHANNEL)
+    refresh_custom()
+    SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"]).start()

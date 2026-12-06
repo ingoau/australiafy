@@ -1,0 +1,5 @@
+services:
+  australiafy:
+    image: ghcr.io/ingoau/australiafy:latest
+    restart: unless-stopped
+    env_file: .env
