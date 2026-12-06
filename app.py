@@ -18,7 +18,8 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("australiafy")
 
 CHANNEL = os.environ["SLACK_CHANNEL_ID"]
-PREFIX = os.environ.get("EMOJI_PREFIX", "au-")
+SUFFIX = "_australian"
+EMOJI = re.compile(r":([a-z0-9_+'\-]+):")
 EMOJI_DATA = "https://cdn.jsdelivr.net/npm/emoji-datasource@15.1.2/emoji.json"
 EMOJI_IMG = "https://cdn.jsdelivr.net/npm/emoji-datasource-apple@15.1.2/img/apple/64/"
 
@@ -67,7 +68,7 @@ def flip(data: bytes, ext: str) -> bytes:
 
 
 def australiafy(name: str) -> str | None:
-    new = (PREFIX + name)[:100]
+    new = name[: 100 - len(SUFFIX)] + SUFFIX
     if new in custom:
         return new
     url = image_url(name)
@@ -90,8 +91,10 @@ def australiafy(name: str) -> str | None:
 def on_message(event, client):
     if event.get("channel") != CHANNEL or event.get("subtype") or event.get("bot_id"):
         return
-    names = re.findall(r":([a-z0-9_+'\-]+):", event.get("text", ""))
-    names = [n for n in dict.fromkeys(names) if not n.startswith("skin-tone-")][:10]
+    text = event.get("text", "")
+    if EMOJI.sub("", text).strip():
+        return  # only messages made up of nothing but emoji
+    names = [n for n in dict.fromkeys(EMOJI.findall(text)) if not n.startswith("skin-tone-")]
     for name in names:
         try:
             new = australiafy(name)
