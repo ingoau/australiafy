@@ -56,15 +56,30 @@ def image_url(name: str, depth: int = 0) -> str | None:
     return None
 
 
-def flip(data: bytes, ext: str) -> bytes:
+def flip(data: bytes) -> tuple[bytes, str]:
+    """Rotate an emoji 180 degrees. Returns the image and its file extension.
+
+    The format comes from the image itself, not the URL: Slack serves some
+    emoji (e.g. animated WebP) under a .png URL. Animated images that aren't
+    GIF or WebP come back as GIF: writing several frames to PNG/JPEG makes
+    ImageMagick split them into out-0.png, out-1.png, ... instead of out.png.
+    """
     with tempfile.TemporaryDirectory() as d:
-        src, dst = f"{d}/in.{ext}", f"{d}/out.{ext}"
+        src = f"{d}/in"
         open(src, "wb").write(data)
+        info = subprocess.run(
+            ["magick", "identify", "-format", "%m\\n", src],
+            check=True, capture_output=True, text=True,
+        ).stdout.split()
+        fmt = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp"}.get(info[0], "png")
+        if len(info) > 1 and fmt != "webp":
+            fmt = "gif"
+        dst = f"{d}/out.{fmt}"
         cmd = ["magick", src, "-coalesce", "-rotate", "180", "+repage"]
-        if ext == "gif":
+        if fmt == "gif":
             cmd += ["-layers", "optimize"]
         subprocess.run([*cmd, dst], check=True)
-        return open(dst, "rb").read()
+        return open(dst, "rb").read(), fmt
 
 
 def australiafy(name: str) -> str | None:
@@ -74,9 +89,9 @@ def australiafy(name: str) -> str | None:
     url = image_url(name)
     if not url:
         return None  # not an emoji, e.g. "12:30:45"
-    ext = url.rsplit(".", 1)[-1].split("?")[0].lower()
     with urllib.request.urlopen(url) as r:
-        image = io.BytesIO(flip(r.read(), ext))
+        flipped, ext = flip(r.read())
+    image = io.BytesIO(flipped)
     image.name = f"{new}.{ext}"
     try:
         uploader.api_call("emoji.add", data={"name": new, "mode": "data"}, files={"image": image})
